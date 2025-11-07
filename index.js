@@ -1,97 +1,74 @@
-// Event-driven E-commerce Pipeline — Fixed and Cleaned Module
-// ==================================================================
-// Single-file development/test module. Split into separate files for production.
+// index.js — Fullstack Event-Driven E-commerce Pipeline (Frontend + Backend)
+// ==========================================================================
 
-// Defensive require helper
+const express = require('express');
+const path = require('path');
+const cors = require('cors');
+
+// --- Safe dynamic imports for optional modules (Kafka, Mongo) ---
 function safeRequire(name) {
-  try {
-    return require(name);
-  } catch (err) {
-    return null;
-  }
+  try { return require(name); }
+  catch { return null; }
 }
 
 const kafkaPkg = safeRequire('kafkajs');
 const mongoosePkg = safeRequire('mongoose');
 
-// --------------------------
-// Kafka producer/consumer factories
-// --------------------------
+// --- Shared: Mock Kafka producer for environments without Kafka ---
 let kafkaClient = null;
-
 function createMockProducer() {
   const sends = [];
   return {
     sends,
     send: async (msg) => {
       sends.push(msg);
+      console.log('⚠️ Mock Kafka event:', msg);
       return Promise.resolve();
     }
   };
 }
 
-async function createProducer(options = {}) {
-  if (kafkaPkg) {
-    if (!kafkaClient) kafkaClient = new kafkaPkg.Kafka({ clientId: options.clientId || 'ecommerce-pipeline', brokers: options.brokers || ['localhost:9092'] });
-    const producer = kafkaClient.producer();
-    await producer.connect();
-    return producer;
+async function createProducer() {
+  if (process.env.KAFKA_DISABLED || !kafkaPkg) {
+    console.warn('⚠️ Kafka disabled (mock mode)');
+    return createMockProducer();
   }
 
-  // Fallback mock producer
-  console.warn('kafkajs not found — using mock producer (events will NOT be sent to Kafka).');
-  return createMockProducer();
+  if (!kafkaClient) kafkaClient = new kafkaPkg.Kafka({ clientId: 'ecommerce-pipeline', brokers: ['localhost:9092'] });
+  const producer = kafkaClient.producer();
+  await producer.connect();
+  console.log('✅ Connected to Kafka broker');
+  return producer;
 }
 
-async function createConsumer() {
-  if (!kafkaPkg) {
-    console.warn('kafkajs not found — createConsumer is a no-op in mock mode.');
-    return { run: async () => {}, disconnect: async () => {} };
-  }
-  const client = new kafkaPkg.Kafka({ clientId: 'consumer', brokers: ['localhost:9092'] });
-  const consumer = client.consumer({ groupId: 'default-group' });
-  await consumer.connect();
-  return consumer;
-}
-
-// --------------------------
-// MongoDB connection or in-memory store
-// --------------------------
+// --- Shared: MongoDB or fallback in-memory database ---
 let mongooseConnection = null;
-let InMemoryDB = null;
+let InMemoryDB = { orders: new Map() };
 
-async function connectMongo(uri = 'mongodb://localhost:27017/ecommerce') {
-  // If uri explicitly indicates memory, use in-memory DB regardless
+async function connectMongo(uri = process.env.MONGODB_URI || 'memory://test') {
   if (typeof uri === 'string' && uri.startsWith('memory:')) {
-    InMemoryDB = InMemoryDB || { orders: new Map() };
+    console.warn('🧠 Using in-memory database (no MongoDB).');
     return null;
   }
 
   if (mongoosePkg) {
     mongooseConnection = mongoosePkg;
     try {
-      if (mongooseConnection.connection && mongooseConnection.connection.readyState === 1) return mongooseConnection;
-      await mongooseConnection.connect(uri, { useNewUrlParser: true, useUnifiedTopology: true });
-      console.log('✅ MongoDB connected via mongoose');
+      await mongooseConnection.connect(uri);
+      console.log('✅ Connected to MongoDB');
       return mongooseConnection;
     } catch (err) {
-      console.warn('Failed to connect mongoose — falling back to in-memory DB:', err.message);
-      InMemoryDB = InMemoryDB || { orders: new Map() };
+      console.warn('⚠️ Failed to connect to MongoDB — using in-memory DB:', err.message);
       return null;
     }
   }
 
-  // Fallback: simple in-memory store
-  InMemoryDB = InMemoryDB || { orders: new Map() };
-  console.warn('mongoose not found — using in-memory DB. Data will not persist.');
+  console.warn('⚠️ Mongoose not installed — using in-memory DB.');
   return null;
 }
 
-// --------------------------
-// Order model factory with caching
-// --------------------------
+// --- Order Model (Mongo or in-memory) ---
 let cachedOrderModel = null;
-
 function createOrderModel() {
   if (cachedOrderModel) return cachedOrderModel;
 
@@ -104,16 +81,13 @@ function createOrderModel() {
       status: { type: String, default: 'CREATED' },
       events: [{ type: Object }]
     });
-    const modelName = 'Order';
-    const existing = mongooseConnection.models && mongooseConnection.models[modelName];
-    cachedOrderModel = existing || mongooseConnection.model(modelName, orderSchema);
+    cachedOrderModel = mongooseConnection.model('Order', orderSchema);
     return cachedOrderModel;
   }
 
-  // In-memory model API
   class InMemoryOrder {
     constructor(attrs = {}) {
-      this.orderId = attrs.orderId || `ord_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+      this.orderId = attrs.orderId || `ord_${Date.now()}`;
       this.userId = attrs.userId || null;
       this.items = attrs.items || [];
       this.status = attrs.status || 'CREATED';
@@ -124,16 +98,11 @@ function createOrderModel() {
       return this;
     }
     static async find() {
-      return Array.from(InMemoryDB.orders.values()).map(o => ({ ...o }));
+      return Array.from(InMemoryDB.orders.values());
     }
     static async findOne(query) {
-      if (!query) return null;
       for (const o of InMemoryDB.orders.values()) {
-        let match = true;
-        for (const k of Object.keys(query)) {
-          if (o[k] !== query[k]) { match = false; break; }
-        }
-        if (match) return { ...o };
+        if (o.orderId === query.orderId) return { ...o };
       }
       return null;
     }
@@ -143,156 +112,100 @@ function createOrderModel() {
   return cachedOrderModel;
 }
 
-// --------------------------
-// Controllers (plain handlers)
-// --------------------------
-function createOrderControllerDeps({ producer, OrderModel }) {
-  async function createOrderHandler(req, res) {
+// --- Controller Handlers ---
+function createOrderController({ producer, OrderModel }) {
+  const createOrderHandler = async (req, res) => {
     try {
-      const payload = (req && req.body) || {};
-      if (!payload.orderId) payload.orderId = `ord_${Date.now()}`;
+      const payload = req.body || {};
       const order = new OrderModel(payload);
       await order.save();
 
       const event = {
         eventId: `evt_${Date.now()}`,
         eventType: 'OrderCreated',
-        eventVersion: 1,
         orderId: order.orderId,
         payload: { userId: order.userId, items: order.items },
-        correlationId: order.orderId,
         occurredAt: new Date().toISOString()
       };
 
-      if (producer && typeof producer.send === 'function') {
-        try {
-          await producer.send({ topic: 'order-events', messages: [{ key: order.orderId, value: JSON.stringify(event) }] });
-        } catch (err) {
-          // Do not fail creation if producer send fails; log and continue.
-          console.warn('Producer.send failed:', err && err.message);
-        }
+      if (producer && producer.send) {
+        await producer.send({ topic: 'order-events', messages: [{ key: order.orderId, value: JSON.stringify(event) }] });
       }
 
-      if (res && typeof res.status === 'function') return res.status(201).json(order);
-      return { status: 201, json: order };
+      res.status(201).json(order);
     } catch (err) {
-      console.error('createOrderHandler error', err);
-      if (res && typeof res.status === 'function') return res.status(500).json({ error: err.message });
-      return { status: 500, json: { error: err.message } };
+      res.status(500).json({ error: err.message });
     }
-  }
+  };
 
-  async function listOrdersHandler(req, res) {
-    try {
-      const orders = await OrderModel.find();
-      if (res && typeof res.json === 'function') return res.json(orders);
-      return { status: 200, json: orders };
-    } catch (err) {
-      console.error('listOrdersHandler error', err);
-      if (res && typeof res.status === 'function') return res.status(500).json({ error: err.message });
-      return { status: 500, json: { error: err.message } };
-    }
-  }
+  const listOrdersHandler = async (req, res) => {
+    const orders = await OrderModel.find();
+    res.json(orders);
+  };
 
-  async function getOrderHandler(req, res) {
-    try {
-      const orderId = req && req.params && req.params.orderId;
-      const order = await OrderModel.findOne({ orderId });
-      if (!order) {
-        if (res && typeof res.status === 'function') return res.status(404).json({ error: 'order not found' });
-        return { status: 404, json: { error: 'order not found' } };
-      }
-      if (res && typeof res.json === 'function') return res.json(order);
-      return { status: 200, json: order };
-    } catch (err) {
-      console.error('getOrderHandler error', err);
-      if (res && typeof res.status === 'function') return res.status(500).json({ error: err.message });
-      return { status: 500, json: { error: err.message } };
-    }
-  }
+  const getOrderHandler = async (req, res) => {
+    const order = await OrderModel.findOne({ orderId: req.params.orderId });
+    if (!order) return res.status(404).json({ error: 'Order not found' });
+    res.json(order);
+  };
 
   return { createOrderHandler, listOrdersHandler, getOrderHandler };
 }
 
-function createOrderRoutes({ producer }) {
+// --- Express app startup ---
+(async () => {
+  await connectMongo();
+  const producer = await createProducer();
   const OrderModel = createOrderModel();
-  const handlers = createOrderControllerDeps({ producer, OrderModel });
+  const { createOrderHandler, listOrdersHandler, getOrderHandler } = createOrderController({ producer, OrderModel });
 
-  let router = null;
-  const expressLocal = safeRequire('express');
-  if (expressLocal) {
-    router = expressLocal.Router();
-    router.post('/', handlers.createOrderHandler);
-    router.get('/', handlers.listOrdersHandler);
-    router.get('/:orderId', handlers.getOrderHandler);
-  }
+  const app = express();
+  app.use(cors());
+  app.use(express.json());
 
-  return { router, handlers, OrderModel };
-}
+  // API routes
+  app.post('/api/orders', createOrderHandler);
+  app.get('/api/orders', listOrdersHandler);
+  app.get('/api/orders/:orderId', getOrderHandler);
 
-// --------------------------
-// Tests
-// --------------------------
-async function runTests() {
-  console.log('Running built-in tests...');
+  // Frontend UI (simple HTML + JS)
+  app.get('/', (req, res) => {
+    res.send(`
+      <!DOCTYPE html>
+      <html lang="en">
+      <head>
+        <meta charset="UTF-8" />
+        <title>🚀 E-commerce Orders</title>
+        <style>
+          body { font-family: Arial; padding: 2rem; background: #fafafa; }
+          button { padding: 10px 20px; background: #4CAF50; color: white; border: none; cursor: pointer; }
+          button:hover { background: #45a049; }
+          .order { margin: 10px 0; padding: 10px; background: #fff; border-radius: 8px; box-shadow: 0 1px 4px rgba(0,0,0,0.1); }
+        </style>
+      </head>
+      <body>
+        <h1>🚀 Event-driven E-commerce Orders</h1>
+        <button id="create">Create New Order</button>
+        <h2>Existing Orders</h2>
+        <div id="orders"></div>
+        <script>
+          async function loadOrders() {
+            const res = await fetch('/api/orders');
+            const data = await res.json();
+            const list = document.getElementById('orders');
+            list.innerHTML = data.map(o => '<div class=\"order\"><b>' + o.orderId + '</b> — ' + o.status + '</div>').join('');
+          }
+          document.getElementById('create').onclick = async () => {
+            await fetch('/api/orders', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ userId:'u1', items:[{productId:'p1', qty:1}] }) });
+            loadOrders();
+          };
+          loadOrders();
+        </script>
+      </body>
+      </html>
+    `);
+  });
 
-  await connectMongo('memory://test');
-  const mockProducer = createMockProducer();
-  const { handlers } = createOrderRoutes({ producer: mockProducer });
-
-  // Test 1: create order
-  const req1 = { body: { userId: 'u1', items: [{ productId: 'p1', qty: 2 }] } };
-  const res1 = await handlers.createOrderHandler(req1, null);
-  if (res1.status !== 201) throw new Error(`Test1 failed: expected 201 got ${res1.status}`);
-  const created = res1.json;
-  if (!created.orderId) throw new Error('Test1 failed: orderId not set');
-  console.log('Test1 passed — createOrderHandler returned 201 and orderId');
-
-  // Test 2: list orders
-  const res2 = await handlers.listOrdersHandler(null, null);
-  const list = res2.json || res2;
-  if (!Array.isArray(list)) throw new Error('Test2 failed: expected array of orders');
-  if (list.length < 1) throw new Error('Test2 failed: expected at least 1 order in list');
-  console.log('Test2 passed — listOrdersHandler returned array with at least one order');
-
-  // Test 3: get single order
-  const req3 = { params: { orderId: created.orderId } };
-  const res3 = await handlers.getOrderHandler(req3, null);
-  const single = res3.json || res3;
-  if (!single || single.orderId !== created.orderId) throw new Error('Test3 failed: returned wrong order');
-  console.log('Test3 passed — getOrderHandler returned created order');
-
-  // Test 4: producer recorded sends
-  if (mockProducer.sends.length === 0) {
-    console.log('Test4 info — mock producer has no recorded sends (producer optional)');
-  } else {
-    console.log('Test4 passed — mock producer recorded sends');
-  }
-
-  console.log('All built-in tests passed.');
-}
-
-// --------------------------
-// Exports
-// --------------------------
-module.exports = {
-  connectMongo,
-  createProducer,
-  createConsumer,
-  createOrderRoutes,
-  createMockProducer,
-  runTests
-};
-
-// Run tests if executed directly
-if (require.main === module) {
-  (async () => {
-    try {
-      await runTests();
-      console.log('\nTo start the real service with real MongoDB and Kafka, install mongoose/kafkajs and mount the router on an express app.');
-    } catch (err) {
-      console.error('Built-in tests failed:', err);
-      process.exit(1);
-    }
-  })();
-}
+  const PORT = process.env.PORT || 4001;
+  app.listen(PORT, '0.0.0.0', () => console.log(`✅ Fullstack app running at http://localhost:${PORT}`));
+})();
